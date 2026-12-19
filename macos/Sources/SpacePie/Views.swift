@@ -580,10 +580,23 @@ final class Page: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var rows = rows
         if let f = rowFilter { rows = Page.without(rows, f) }
         let arrange = sortable && onResort == nil && (!keepOrder || userSorted)
+        // The selection follows its items, never the row numbers: a refill must not leave another file selected.
+        let old = selectedItems
         items = arrange ? sorted(rows) : rows
         table.resetHover()
         table.emptyText = rows.isEmpty ? emptyText : nil
         table.reloadData()
+        if old.isEmpty && table.selectedRowIndexes.isEmpty { return }
+        var keep = IndexSet()
+        if old.count <= 500 {
+            let ids = Set(old.map { ObjectIdentifier($0) })
+            let paths = Set(old.compactMap { $0.fullPath })
+            for (i, it) in items.enumerated() {
+                if ids.contains(ObjectIdentifier(it)) || (!paths.isEmpty && it.fullPath.map { paths.contains($0) } == true)
+                    || old.contains(where: { Page.sameRow($0, it) }) { keep.insert(i) }
+            }
+        }
+        if keep != table.selectedRowIndexes { table.selectRowIndexes(keep, byExtendingSelection: false) }
     }
 
     /// While a delete runs: rows it has deleted already, left out whenever the page is filled.

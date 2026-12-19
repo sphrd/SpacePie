@@ -67,6 +67,25 @@ extension MainWindowController {
             : "Added \(Fmt.count(added)) item\(added == 1 ? "" : "s") to the delete list: now \(Fmt.count(basket.count)) item\(basket.count == 1 ? "" : "s"), \(Fmt.size(total)). Open the Delete list tab to review and delete them."
     }
 
+    /// True when folder target b already deletes path (it is inside b and not in a folder b keeps).
+    static func covers(_ b: DeleteTarget, _ path: String) -> Bool {
+        guard b.isDir || b.emptyTrash, !PathUtil.same(b.path, path), PathUtil.isWithin(path, b.path) else { return false }
+        let first = String(PathUtil.trim(path).dropFirst(PathUtil.trim(b.path).count + 1).split(separator: "/").first ?? "")
+        return !b.exclude.contains(first)
+    }
+
+    /// The targets without those another one already deletes (the same file in two suggestions, an item inside a
+    /// listed folder): it would fail with "no such file" and its size would count twice.
+    static func withoutCovered(_ targets: [DeleteTarget]) -> [DeleteTarget] {
+        var out: [DeleteTarget] = []
+        for t in targets {
+            if targets.contains(where: { $0 !== t && covers($0, t.path) }) { continue }
+            if out.contains(where: { PathUtil.same($0.path, t.path) && $0.emptyTrash == t.emptyTrash && ($0.contentsOnly == t.contentsOnly || !$0.contentsOnly) }) { continue }
+            out.append(t)
+        }
+        return out
+    }
+
     /// Adds a target unless it is already covered; drops entries that the new folder covers.
     @discardableResult
     func addTarget(_ t: DeleteTarget) -> Bool {
@@ -77,10 +96,10 @@ extension MainWindowController {
         }
         for b in basket where !b.emptyTrash {
             if PathUtil.same(b.path, t.path) && b.contentsOnly == t.contentsOnly { return false }
-            if b.isDir && !PathUtil.same(b.path, t.path) && PathUtil.isWithin(t.path, b.path) { return false }   // inside a folder already listed
+            if MainWindowController.covers(b, t.path) { return false }                                           // inside a folder already listed
             if b.isDir && !b.contentsOnly && PathUtil.same(b.path, t.path) { return false }                       // the whole folder is listed
         }
-        if t.isDir { basket.removeAll { !$0.emptyTrash && !PathUtil.same($0.path, t.path) && PathUtil.isWithin($0.path, t.path) } }
+        if t.isDir || t.emptyTrash { basket.removeAll { !$0.emptyTrash && MainWindowController.covers(t, $0.path) } }
         if t.isDir && !t.contentsOnly { basket.removeAll { !$0.emptyTrash && PathUtil.same($0.path, t.path) && $0.contentsOnly } }
         basket.append(t)
         return true
@@ -148,7 +167,10 @@ extension MainWindowController {
             } else if touched && left == 0 { return false }
         }
         if t.isDir || t.emptyTrash {
-            if let n = findScanned(t.path, exact: true), !n.insideSkipped { t.size = MainWindowController.sizeExcluding(n, t.exclude) }
+            if let n = findScanned(t.path, exact: true), !n.insideSkipped {
+                if t.emptyTrash, case .contents(let size, _, _, _, _) = MainWindowController.trashContents(n, items: 1) { t.size = size }
+                else { t.size = MainWindowController.sizeExcluding(n, t.exclude) }
+            }
             else if let m = measured[PathUtil.trim(t.path)] { t.size = m }
         } else {
             var st = stat()
@@ -322,7 +344,8 @@ extension MainWindowController {
     }
 
     /// Asks, deletes (or moves to the Trash) with the delete strip, then updates the scan. done(nil) when cancelled.
-    func confirmAndDelete(_ targets: [DeleteTarget], trash: Bool, _ done: @escaping (DeleteJob?) -> Void) {
+    func confirmAndDelete(_ targets0: [DeleteTarget], trash: Bool, _ done: @escaping (DeleteJob?) -> Void) {
+        let targets = MainWindowController.withoutCovered(targets0)
         let scannedRoots = roots.filter { !$0.readOnly }.compactMap { $0.node?.fullPath }
         if targets.contains(where: { t in !t.emptyTrash && !t.contentsOnly && scannedRoots.contains { PathUtil.same($0, t.path) } }) {
             alert("A scanned drive or folder cannot be deleted here", "Select items inside it instead.")
@@ -389,6 +412,10 @@ extension MainWindowController {
             return (t, findScanned(PathUtil.parent(t.path), exact: true))
         }
         let before = roots.compactMap { $0.node }.reduce(Int64(0)) { $0 + $1.size }
+        let watch = trash ? [] : spaceBeforeDelete(targets)
+        // Each target's link table, taken here on the main thread (hard links counted once after the delete too).
+        let tables = targets.map { (PathUtil.trim($0.path), linkTable(for: $0.path)) }
+        func links(_ p: String) -> LinkTable? { tables.first { PathUtil.same($0.0, p) }?.1 ?? nil }
         let job = DeleteJob()
         job.trash = trash
         deleteJob = job
@@ -403,11 +430,15 @@ extension MainWindowController {
             var fresh: [(DirNode, DirNode)] = []
             var measured: [String: Int64] = [:]       // what is left of folders that were not deleted completely
             for (t, dn) in dirTargets where PathUtil.exists(t.path) {
-                let n = Scanner().run(t.path)
+                let n = Scanner(links: links(t.path) ?? LinkTable()).run(t.path)
                 if let dn = dn { fresh.append((dn, n)) }
                 measured[PathUtil.trim(t.path)] = MainWindowController.sizeExcluding(n, t.exclude)
             }
+            // A deleted file that counted a hard-linked file's size: one of its other links counts it from now on.
+            var relink: [String] = []
+            for (p, t) in tables { if let t = t { relink += t.releaseMissing(dirs: [PathUtil.parent(p)], trees: [p]) } }
             DispatchQueue.main.async {
+                self.queueLinkFolders(relink)
                 self.whenNoReaders {
                     // The folder open now (the window stayed browsable), or the nearest one left of it.
                     var target = self.current
@@ -470,6 +501,7 @@ extension MainWindowController {
                             }
                         }
                     }
+                    if !trash { self.checkSpaceAfterDelete(watch, freed: max(freed, job.bytesDone)) }
                     done(job)
                 }
             }

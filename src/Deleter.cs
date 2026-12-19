@@ -57,7 +57,10 @@ namespace SpacePie
 
         public void Run(List<DeleteTarget> targets, bool recycle)
         {
-            foreach (var t in targets)
+            // Recycle Bins first: emptying one afterwards would delete for good what was just moved into it.
+            var ordered = targets.FindAll(x => x.RecycleBin);
+            ordered.AddRange(targets.FindAll(x => !x.RecycleBin));
+            foreach (var t in ordered)
             {
                 if (Stop) return;
                 Current = t.RecycleBin ? t.BinName : t.Path;
@@ -131,28 +134,46 @@ namespace SpacePie
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         static extern int SHEmptyRecycleBinW(IntPtr hwnd, string root, uint flags);
 
-        [StructLayout(LayoutKind.Sequential)]
-        struct SHQUERYRBINFO { public int cbSize; public long i64Size, i64NumItems; }
+        // shellapi.h packs SHQUERYRBINFO to 1 byte on 32-bit Windows (20 bytes) and naturally on 64-bit (24 bytes).
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct SHQUERYRBINFO32 { public int cbSize; public long i64Size, i64NumItems; }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        struct SHQUERYRBINFO64 { public int cbSize; public long i64Size, i64NumItems; }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-        static extern int SHQueryRecycleBinW(string root, ref SHQUERYRBINFO info);
+        static extern int SHQueryRecycleBinW(string root, ref SHQUERYRBINFO32 info);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SHQueryRecycleBinW(string root, ref SHQUERYRBINFO64 info);
 
         /// <summary>Size and item count of the Recycle Bin on the drive with root (e.g. C:\; 0, 0 when it cannot be read).</summary>
         public static long RecycleBinSize(string root, out long items)
         {
-            var info = new SHQUERYRBINFO { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO)) };
             items = 0;
-            if (SHQueryRecycleBinW(string.IsNullOrEmpty(root) ? null : root, ref info) != 0) return 0;
-            items = info.i64NumItems;
-            return info.i64Size;
+            string r = string.IsNullOrEmpty(root) ? null : root;
+            if (IntPtr.Size == 8)
+            {
+                var info64 = new SHQUERYRBINFO64 { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO64)) };
+                if (SHQueryRecycleBinW(r, ref info64) != 0) return 0;
+                items = info64.i64NumItems;
+                return info64.i64Size;
+            }
+            var info32 = new SHQUERYRBINFO32 { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO32)) };
+            if (SHQueryRecycleBinW(r, ref info32) != 0) return 0;
+            items = info32.i64NumItems;
+            return info32.i64Size;
         }
+
+        /// <summary>What emptied Recycle Bins held (measured just before each was emptied).</summary>
+        public long BinBytesFreed;
 
         void EmptyRecycleBin(string root)
         {
             long items;
-            RecycleBinSize(root, out items);
+            long size = RecycleBinSize(root, out items);
             int hr = SHEmptyRecycleBinW(IntPtr.Zero, string.IsNullOrEmpty(root) ? null : root, 0x1 | 0x2 | 0x4);   // no confirmation, no progress, no sound
-            if (hr == 0) FilesDeleted += items;
+            if (hr == 0) { FilesDeleted += items; BinBytesFreed += size; }
             else if (items > 0) lock (Errors) Errors.Add(DeleteTarget.BinNameOf(root) + "  -  could not be emptied (0x" + hr.ToString("X8") + ")");
         }
 

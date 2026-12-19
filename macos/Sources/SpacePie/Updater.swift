@@ -252,6 +252,7 @@ final class UpdateController {
     private var window: UpdateWindow?
     private var release: ReleaseInfo?
     private var checking = false
+    private var manualPending = false
     private var downloading = false
     private var cancelFlag = false
     var canRestart: () -> Bool = { true }
@@ -272,13 +273,20 @@ final class UpdateController {
     private func closeWindow() { window?.close() }
 
     func check(manual: Bool) {
-        if checking || downloading { if manual { _ = show() }; return }
+        if downloading { if manual { _ = show() }; return }
+        if checking {
+            // Asked while the automatic check runs: show that check's progress, then its answer whatever it is.
+            if manual { manualPending = true; show().setStep("Checking for updates...", "Looking for the latest release on GitHub.", [("Close", closeWindow)]) }
+            return
+        }
         checking = true
         if manual { show().setStep("Checking for updates...", "Looking for the latest release on GitHub.", [("Close", closeWindow)]) }
         DispatchQueue.global(qos: .utility).async {
             let result = Result { try Updater.latest() }
             DispatchQueue.main.async {
                 self.checking = false
+                let manual = manual || self.manualPending
+                self.manualPending = false
                 if manual && self.window == nil { return }                     // closed while checking
                 switch result {
                 case .failure(let e):
@@ -327,7 +335,7 @@ final class UpdateController {
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { () -> Void in
                 let file = try Updater.download(r, progress: { done, total in
-                    if Date().timeIntervalSince(last) < 0.1 && done < total { return }
+                    if Date().timeIntervalSince(last) < 0.1 && (total <= 0 || done < total) { return }
                     last = Date()
                     let t = total > 0 ? "\(label): \(Fmt.size(done)) of \(Fmt.size(total)) (\(Int(100 * Double(done) / Double(total))) %)" : "\(label): \(Fmt.size(done))"
                     let f = total > 0 ? Double(done) / Double(total) : 0

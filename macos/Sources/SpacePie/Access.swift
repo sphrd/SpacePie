@@ -172,7 +172,7 @@ enum AdminRemove {
                 let d = shellQuote(trashDestination(PathUtil.name(p), &taken))
                 lines.append("/bin/mv -f \(q) \(d) && /usr/sbin/chown -R \(uid):\(gid) \(d)")
             } else {
-                lines.append("/bin/rm -rf \(q)")
+                lines.append("/bin/rm -rfx \(q)")   // -x: never into a drive mounted inside it
             }
         }
         return lines.joined(separator: "; ") + "; true"

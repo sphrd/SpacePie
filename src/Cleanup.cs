@@ -167,11 +167,11 @@ namespace SpacePie
             }
             SuggestionsChartWhileLooking();
             UpdateSuggestionButtons();
-            var scanned = roots.Where(r => r.Node != null && !r.ReadOnly && OnDrive(r.Path, disk)).Select(r => r.Node).ToList();
+            var scanned = OutermostTrees(roots.Where(r => r.Node != null && !r.ReadOnly && OnDrive(r.Path, disk)).Select(r => r.Node).ToList());
             var installed = apps == null ? null : apps.Where(a => !a.Uninstalled).ToList();
             List<Suggestion> found = null;
             suggestFinding = true;
-            Task.Factory.StartNew(() => { found = FindSuggestions(scanned, disk, installed); })
+            Task.Run(() => { found = FindSuggestions(scanned, disk, installed); })
                 .ContinueWith(t =>
                 {
                     if (IsDisposed) return;
@@ -183,6 +183,12 @@ namespace SpacePie
                         return;
                     }
                     var before = suggestions;
+                    // The trees changed under the search (live updates): keep what is shown and look again later.
+                    if (t.IsFaulted)
+                    {
+                        suggestionsDirty = true;
+                        if (before != null) { ShowSuggestions(); return; }
+                    }
                     suggestions = StableOrder(t.IsFaulted ? new List<Suggestion>() : found, before);
                     sugRead.Clear();   // folders read for expanded rows outside the scans: read again when shown
                     // Safe suggestions start ticked, "review first" ones unticked; earlier choices are kept.
@@ -319,7 +325,7 @@ namespace SpacePie
             DirNode read;
             if (sugRead.TryGetValue(path, out read)) return read;
             if (sugReading.Add(path))
-                Task.Factory.StartNew(() => { try { return new Scanner().Run(path); } catch (Exception) { return null; } })
+                Task.Run(() => { try { return new Scanner().Run(path); } catch (Exception) { return null; } })
                     .ContinueWith(t =>
                     {
                         sugReading.Remove(path);
@@ -712,8 +718,23 @@ namespace SpacePie
                 var n = stack.Pop();
                 if (n != root && skip != null && skip(n)) continue;
                 if (n != root && string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase)) { yield return n; continue; }
-                if (n.Children != null) foreach (var c in n.Children) stack.Push(c);
+                if (n.Children != null) foreach (var c in n.Children.ToArray()) stack.Push(c);
             }
+        }
+
+        /// <summary>The trees without those inside another one (a folder also scanned as its own root is listed once).</summary>
+        static List<DirNode> OutermostTrees(List<DirNode> trees)
+        {
+            var paths = trees.Select(t => t.FullPath).ToList();
+            var kept = new List<DirNode>();
+            for (int i = 0; i < trees.Count; i++)
+            {
+                bool inside = false;
+                for (int j = 0; j < trees.Count && !inside; j++)
+                    inside = j != i && IsWithin(paths[i], paths[j]) && (j < i || !SamePath(paths[i], paths[j]));
+                if (!inside) kept.Add(trees[i]);
+            }
+            return kept;
         }
 
         static readonly string[] AppRoots =

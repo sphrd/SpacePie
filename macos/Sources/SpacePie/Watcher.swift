@@ -117,15 +117,25 @@ extension MainWindowController {
                 rep.historyDone = true
                 DispatchQueue.main.async { self.applyChanges() }
             }
-        } else if b.lost && !missed.contains(where: { $0 === r }) { missed.append(r); updateLiveLabel() }
+        } else if b.lost {
+            // A subfolder FSEvents could not report file by file is scanned again; losing the root needs a rescan.
+            let root = PathUtil.trim(r.path)
+            if b.lostDirs.isEmpty || b.lostDirs.contains(where: { PathUtil.isWithin(root, $0) }) {
+                if !missed.contains(where: { $0 === r }) { missed.append(r); updateLiveLabel() }
+            } else {
+                for d in b.lostDirs where !fsDeep.contains(d) { fsDeep.append(d) }
+            }
+        }
         if fsPending.count > 200_000 {
             if r.replay != nil { DispatchQueue.main.async { self.replayFailed(r, "too many changes") } }
+            else if !missed.contains(where: { $0 === r }) { missed.append(r); updateLiveLabel() }
             return
         }
         // The echo of our own deletes is ignored (it is applied directly); every other change is queued, also while a
         // delete runs (applied when it ends).
         let ignoreOwn = ownDeleting || Date() < ownUntil
         for p in b.paths where !(ignoreOwn && isOwnPath(p)) { fsPending.append(p) }
+        if let rep = r.replay, b.historyDone { rep.left = fsPending.count }
     }
 
     /// Paths of our own delete: equal to or under one of its targets.
@@ -175,19 +185,22 @@ extension MainWindowController {
         if liveWorking { return }
         if busy || scanning || readers > 0 || (fsPending.isEmpty && fsDeep.isEmpty) {
             if livePending && !busy && !scanning && readers == 0 { refreshAfterLive() }
-            if !busy && !scanning && readers == 0 && fsPending.isEmpty && fsDeep.isEmpty { finishReplays() }
+            if !busy && !scanning && readers == 0 { finishReplays() }
             return
         }
         let batch = Array(fsPending.prefix(20000))
         fsPending.removeFirst(batch.count)
+        for r in roots { if let rep = r.replay, rep.historyDone { rep.left = max(0, rep.left - batch.count) } }
         let deep = fsDeep
         fsDeep.removeAll()
         // Everything that touches the disk (looking at each changed path, reading folders again, scanning new ones)
         // runs in the background while the trees are held still; only the small in-memory changes run here, so the
         // window never stops responding, however many changes arrive (e.g. replaying the history after a restart).
-        let scanned = roots.filter { !$0.readOnly }.compactMap { $0.node }
+        let live = roots.filter { !$0.readOnly && $0.node != nil }
+        let scanned = live.compactMap { $0.node }
+        let tables = live.map { (PathUtil.trim($0.path), $0.links) }
         liveWorking = true
-        readInBackground({ MainWindowController.planChanges(batch, deep, scanned) }, { [weak self] plan in
+        readInBackground({ MainWindowController.planChanges(batch, deep, scanned, tables) }, { [weak self] plan in
             guard let self = self else { return }
             self.liveWorking = false
             self.applyPlan(plan)
@@ -203,14 +216,22 @@ extension MainWindowController {
         var structure = false
     }
 
-    static func planChanges(_ batch: [String], _ deep: [String], _ scanned: [DirNode]) -> LivePlan {
+    static func planChanges(_ batch: [String], _ deep: [String], _ scanned: [DirNode], _ tables: [(String, LinkTable)] = []) -> LivePlan {
         let plan = LivePlan()
+        // The link table of the scanned drive or folder holding a path (hard links counted once).
+        func links(_ p: String) -> LinkTable? { tables.filter { PathUtil.isWithin(p, $0.0) }.max { $0.0.count < $1.0.count }?.1 }
+        func scan(_ p: String) -> DirNode { Scanner(links: links(p) ?? LinkTable()).run(p) }
+        // A drive or disk image mounted inside a scanned folder (e.g. /Volumes/USB appearing while / is watched) is a
+        // drive of its own, never part of that tree. The mount table, as the scan uses it: the startup disk's firmlinked
+        // folders (/Users, /Applications) sit on another device than / but are no mounts.
+        let mounts = mountPoints()
+        func mountedHere(_ p: String) -> Bool { mounts.contains(PathUtil.trim(p)) }
         func find(_ p: String, _ exact: Bool) -> DirNode? { MainWindowController.findScanned(in: scanned, p, exact: exact) }
         var handled: [String] = []                   // folders scanned again as a whole: nothing below them is looked at
         // Folders FSEvents could not report file by file: scanned again as a whole.
         for p in deep {
-            guard let n = find(p, true), n.parent != nil, !n.insideSkipped else { continue }
-            if PathUtil.isDir(p) { plan.replace.append((n, Scanner().run(p))) } else { plan.remove.append(n) }
+            guard let n = find(p, true), n.parent != nil, !n.insideSkipped, !mountedHere(p) else { continue }
+            if PathUtil.isDir(p) { plan.replace.append((n, scan(p))) } else { plan.remove.append(n) }
             handled.append(PathUtil.trim(p))
             plan.structure = true
         }
@@ -245,16 +266,26 @@ extension MainWindowController {
                 refreshDir(par)
             }
         }
-        for d in refresh { if let list = Scanner.readFiles(d) { plan.files.append((d, list)) } }
+        for d in refresh { if let list = Scanner.readFiles(d, links: links(d.fullPath)) { plan.files.append((d, list)) } }
+        // A file whose counted link went away: a folder with one of its other links is read again and counts it.
+        var looked = Set(refresh.map { PathUtil.trim($0.fullPath) })
+        let reread = refresh.map { $0.fullPath }, removed = plan.remove.map { $0.fullPath } + deep
+        for (root, t) in tables {
+            let dirs = reread.filter { PathUtil.isWithin($0, root) }, trees = removed.filter { PathUtil.isWithin($0, root) }
+            if dirs.isEmpty && trees.isEmpty { continue }
+            for dp in t.releaseMissing(dirs: dirs, trees: trees) where looked.insert(PathUtil.trim(dp)).inserted {
+                if let d = find(dp, true), !d.insideSkipped, let list = Scanner.readFiles(d, links: t) { plan.files.append((d, list)) }
+            }
+        }
         var done = Set<String>()
         for p in added where done.insert(p).inserted {
-            guard let parent = find(PathUtil.parent(p), true), parent.child(PathUtil.name(p)) == nil, PathUtil.isDir(p) else { continue }
-            let fresh = Scanner().run(p)   // usually small (a new folder); large copies arrive folder by folder anyway
+            guard let parent = find(PathUtil.parent(p), true), parent.child(PathUtil.name(p)) == nil, PathUtil.isDir(p), !mountedHere(p) else { continue }
+            let fresh = scan(p)   // usually small (a new folder); large copies arrive folder by folder anyway
             fresh.name = PathUtil.name(p)
             plan.add.append((parent, fresh))
         }
         for d in revive where d.parent != nil {
-            plan.replace.append((d, Scanner().run(d.fullPath)))
+            plan.replace.append((d, scan(d.fullPath)))
             plan.structure = true
         }
         return plan
@@ -279,7 +310,7 @@ extension MainWindowController {
             if plan.structure { deniedCache.removeAll(); for p in pages where p !== pContents { p.stale = true } }
         }
         if livePending && Date().timeIntervalSince(lastLiveRefresh) >= 4 { refreshAfterLive() }
-        if fsPending.isEmpty && fsDeep.isEmpty { finishReplays() }
+        finishReplays()
     }
 
     /// Shows live changes without disturbing the user: values update in place, the selection and scroll position stay.

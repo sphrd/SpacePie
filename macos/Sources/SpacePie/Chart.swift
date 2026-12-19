@@ -139,6 +139,9 @@ final class PieChart: NSView {
         } else if !on { orbitTimer?.invalidate(); orbitTimer = nil }
     }
 
+    /// The pane is taken out of the window (This Mac): the scan animation must not keep running unseen.
+    func stopWorking() { setWorking(false) }
+
     /// Shows slices; rings > 0 adds that many outer rings with the subfolders of folder slices.
     func setData(_ title: String, _ subtitle: String, _ slices: [ChartSlice], rings: Int = 0) {
         self.title = title; self.subtitle = subtitle; self.slices = slices

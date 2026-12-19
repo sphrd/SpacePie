@@ -547,22 +547,38 @@ extension MainWindowController {
         systemDeleteDialog(items).show(over: window) { i in if i == 0 { go() } else { done?([]) } }
     }
 
-    /// tmutil deletelocalsnapshots <date> for each snapshot, behind the red delete strip (Stop ends after the current one).
+    /// Behind the red delete strip (Stop ends after the current step). A drive whose every snapshot is being deleted is
+    /// thinned first (tmutil thinlocalsnapshots: macOS removes them itself, the way it frees space when it needs it, so
+    /// its own count of available space follows); what is still listed then goes one by one (tmutil deletelocalsnapshots).
     private func deleteSnapshots(_ snaps: [SysItem], _ then: @escaping ([String]) -> Void) {
-        let dates = Array(Set(snaps.map { $0.snapshotDate })).sorted()
-        if dates.isEmpty { then([]); return }
+        let wanted = Set(snaps.map { $0.snapshotDate })
+        if wanted.isEmpty { then([]); return }
+        let volumes = Array(Set(snaps.map { $0.volume }.filter { !$0.isEmpty })).sorted()
         let stop = StopFlag()
         sysStop = stop
         setBusy(true)
-        deleteBar.set("Deleting local snapshots: 0 of \(Fmt.count(dates.count))", "", 0)
+        deleteBar.set("Deleting local snapshots: 0 of \(Fmt.count(wanted.count))", "", 0)
         DispatchQueue.global(qos: .userInitiated).async {
+            let listed = { (v: String) in Set(SystemInfo.parseLocalSnapshots(SystemInfo.run("/usr/bin/tmutil", ["listlocalsnapshots", v]).out).map { $0.date }) }
+            for v in volumes where !stop.stopped {
+                let all = listed(v)
+                guard !all.isEmpty, all.isSubset(of: wanted) else { continue }
+                DispatchQueue.main.async {
+                    self.deleteBar.set("Deleting local snapshots: letting macOS remove them", "tmutil thinlocalsnapshots \(v)", 0)
+                }
+                _ = SystemInfo.run("/usr/bin/tmutil", ["thinlocalsnapshots", v, "999999999999", "4"], timeout: 600)
+            }
+            var still = Set<String>()
+            for v in volumes { still.formUnion(listed(v)) }
+            let dates = volumes.isEmpty ? wanted.sorted() : wanted.intersection(still).sorted()
             var errors: [String] = []
-            var deleted = 0
+            let thinned = wanted.count - dates.count
+            var deleted = thinned
             for (i, d) in dates.enumerated() {
                 if stop.stopped { break }
                 DispatchQueue.main.async {
-                    self.deleteBar.set("Deleting local snapshots: \(Fmt.count(i)) of \(Fmt.count(dates.count))" + (stop.stopped ? "  -  stopping..." : ""),
-                                       "tmutil deletelocalsnapshots \(d)", Double(i) / Double(dates.count))
+                    self.deleteBar.set("Deleting local snapshots: \(Fmt.count(thinned + i)) of \(Fmt.count(wanted.count))" + (stop.stopped ? "  -  stopping..." : ""),
+                                       "tmutil deletelocalsnapshots \(d)", Double(thinned + i) / Double(wanted.count))
                 }
                 let r = SystemInfo.run("/usr/bin/tmutil", ["deletelocalsnapshots", d], timeout: 300)
                 if r.status == 0 { deleted += 1 }
@@ -577,6 +593,108 @@ extension MainWindowController {
                 self.statusLabel.stringValue = "Deleted \(Fmt.count(deleted)) local snapshot\(deleted == 1 ? "" : "s")"
                     + (errors.isEmpty ? "." : "; \(Fmt.count(errors.count)) could not be deleted.") + (stop.stopped ? "  Stopped." : "")
                 then(errors)
+            }
+        }
+    }
+
+    // MARK: space kept by local snapshots after a delete
+
+    struct SpaceWatch { let root: ScanRoot; let freeBefore: Int64; let deleted: Int64 }
+
+    /// The drives a permanent delete touches, with their free blocks (purgeable left out) and the bytes deleted there.
+    func spaceBeforeDelete(_ targets: [DeleteTarget]) -> [SpaceWatch] {
+        // Sizes must be space on disk: file sizes (iCloud-only, sparse, cloned files) could never all come free.
+        if selfTestDir != nil || shotMode || Demo.on || !DirNode.onDisk { return [] }
+        var deleted: [ObjectIdentifier: (ScanRoot, Int64)] = [:]
+        let drives = roots.filter { $0.isDrive && !$0.readOnly }
+        for t in targets {
+            // The drive holding the path (the home folder is on Macintosh HD even though it is mounted at /System/Volumes/Data).
+            guard let disk = MainWindowController.suggestionDisk(for: t.path, volumes: drives.map { $0.path }),
+                  let r = drives.first(where: { PathUtil.same($0.path, disk) }) else { continue }
+            let k = ObjectIdentifier(r)
+            deleted[k] = (r, (deleted[k]?.1 ?? 0) + max(0, t.size))
+        }
+        return deleted.values.map { SpaceWatch(root: $0.0, freeBefore: MainWindowController.capacity($0.0.path, includePurgeable: false).1, deleted: $0.1) }
+    }
+
+    /// APFS frees deleted blocks a moment later, so free space and the chart are read again after a few seconds. When
+    /// much less came free than was deleted and Time Machine local snapshots exist there, they still hold the deleted
+    /// files (Finder does not count that space as free either): offers to delete them.
+    func checkSpaceAfterDelete(_ watch: [SpaceWatch], freed: Int64) {
+        if watch.isEmpty { return }
+        let total = watch.reduce(Int64(0)) { $0 + $1.deleted }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+            var held: (SpaceWatch, Int64, [SystemInfo.LocalSnapshot])?
+            for w in watch where held == nil {
+                // The targets' sizes, scaled to what really left the scan (a stopped delete or skipped items).
+                let deleted = total > 0 && freed > 0 ? min(w.deleted, Int64(Double(w.deleted) * (Double(freed) / Double(total)))) : w.deleted
+                let gained = MainWindowController.capacity(w.root.path, includePurgeable: false).1 - w.freeBefore
+                guard deleted >= 50 * 1_048_576, gained < deleted / 2 else { continue }
+                let snaps = SystemInfo.parseLocalSnapshots(SystemInfo.run("/usr/bin/tmutil", ["listlocalsnapshots", w.root.path]).out)
+                if !snaps.isEmpty { held = (w, max(0, gained), snaps) }
+            }
+            DispatchQueue.main.async {
+                self.updateDriveLabel()
+                self.refreshChart()
+                guard let (w, gained, snaps) = held, !self.busy, !self.scanning, self.window?.attachedSheet == nil,
+                      NSApp.modalWindow == nil else { return }
+                self.offerSnapshotDelete(w.root, snaps, gained: gained)
+            }
+        }
+    }
+
+    private func offerSnapshotDelete(_ r: ScanRoot, _ snaps: [SystemInfo.LocalSnapshot], gained: Int64) {
+        let n = snaps.count
+        let d = PromptDialog(icon: .warn, heading: "The space is not free yet: Time Machine still keeps the deleted files",
+                             text: "Only \(Fmt.size(gained)) of \(r.displayName) became free. \(Fmt.count(n)) Time Machine local snapshot\(n == 1 ? "" : "s") on this drive still hold\(n == 1 ? "s" : "") the deleted files, "
+                                + "so macOS and Finder keep counting their space as used. macOS deletes local snapshots by itself after about a day or when space runs low. "
+                                + "Delete them now to free the space? Your backups on the Time Machine disk stay.",
+                             details: snaps.map { "Local snapshot \($0.date) on \(r.displayName)" },
+                             buttons: [("Delete local snapshots", .danger), ("Not now", .secondary)], defaultIndex: 1, cancelIndex: 1)
+        d.show(over: window) { [weak self] i in
+            guard i == 0, let self = self, !self.busy, !self.scanning else { return }
+            let items = snaps.map { s -> SysItem in
+                let it = SysItem(.snapshot); it.snapshotDate = s.date; it.volume = r.path; return it
+            }
+            let before = MainWindowController.capacity(r.path, includePurgeable: false).1
+            self.deleteSnapshots(items) { errors in
+                let done = {
+                    if self.pSystem != nil { self.loadSystem() }
+                    self.reportSpaceAfterSnapshots(r, before)
+                }
+                if errors.isEmpty { done(); return }
+                // tmutil can need an administrator: one password prompt for what is left.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let left = SystemInfo.parseLocalSnapshots(SystemInfo.run("/usr/bin/tmutil", ["listlocalsnapshots", r.path]).out)
+                    var failed = false
+                    if !left.isEmpty {
+                        let cmd = left.map { "/usr/bin/tmutil deletelocalsnapshots " + AdminRemove.shellQuote($0.date) }.joined(separator: "; ") + "; true"
+                        let src = "do shell script " + AdminRemove.appleScriptString(cmd)
+                            + " with prompt " + AdminRemove.appleScriptString("SpacePie wants to delete Time Machine local snapshots to free space.")
+                            + " with administrator privileges"
+                        _ = SystemInfo.run("/usr/bin/osascript", ["-e", src], timeout: 600)
+                        failed = !SystemInfo.parseLocalSnapshots(SystemInfo.run("/usr/bin/tmutil", ["listlocalsnapshots", r.path]).out).isEmpty
+                    }
+                    DispatchQueue.main.async {
+                        done()
+                        if failed {
+                            self.alert("Some local snapshots could not be deleted",
+                                       "Open Terminal and run: sudo tmutil deletelocalsnapshots / - or leave them: macOS deletes them by itself when space is needed.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Free space after the snapshots are gone (APFS needs a moment), shown in the status line, drive label and chart.
+    private func reportSpaceAfterSnapshots(_ r: ScanRoot, _ before: Int64) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+            let now = MainWindowController.capacity(r.path, includePurgeable: false).1
+            DispatchQueue.main.async {
+                self.updateDriveLabel()
+                self.refreshChart()
+                if now > before { self.statusLabel.stringValue = "Deleting the local snapshots freed \(Fmt.size(now - before)) on \(r.displayName)." }
             }
         }
     }

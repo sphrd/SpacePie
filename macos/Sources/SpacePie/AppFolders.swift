@@ -201,6 +201,9 @@ extension MainWindowController {
         }
         l.counts = (l.origin == AppLeftover.originApp || l.origin == AppLeftover.originCache) && l.shared == 1
             && !PathUtil.isWithin(l.path, a.path) && !PathUtil.isWithin(a.path, l.path)
+        // Another app's name fits too, or it is outside the Library and temp folders (e.g. /opt/homebrew/Cellar/<name>):
+        // never sure, so Uninstall never moves it on its own.
+        if l.shared > 1 || area == areaOther { l.match = AppLeftover.nameOnly }
     }
 
     /// The app's size again from its bundle and the found items it made.

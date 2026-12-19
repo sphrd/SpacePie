@@ -182,12 +182,13 @@ namespace SpacePie
                 // 3. Disk, in the background: the changed folders' files, the new folders' contents (by path only).
                 var dirs = files.Where(IsAttached).ToList();
                 var dirPaths = dirs.Select(d => d.FullPath).ToList();
+                var keepExtra = dirs.Select(d => Scanner.ExtraLinks(d, false)).ToList();   // extra hard links stay uncounted
                 var newPaths = added.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 FileRec[][] read = null;
                 DirNode[] scannedNew = null;
                 await Task.Run(() =>
                 {
-                    read = dirPaths.Select(dp => Scanner.ReadFiles(dp)).ToArray();
+                    read = dirPaths.Select((dp, k) => Scanner.ReadFiles(dp, keepExtra[k])).ToArray();
                     scannedNew = newPaths.Select(np => Native.IsDirectory(np) ? new Scanner().Run(np) : null).ToArray();
                 });
                 if (IsDisposed) return;

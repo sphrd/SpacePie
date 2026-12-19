@@ -188,6 +188,7 @@ namespace SpacePie
             var permanent = new Dictionary<DeleteTarget, string>();
             if (recycle)
             {
+                if (targets.Any(t => t.RecycleBin)) note = JoinNotes(note, "The Recycle Bin itself is emptied: its items are deleted for good.");
                 var bins = new Dictionary<string, RecycleLimits.Bin>(StringComparer.OrdinalIgnoreCase);
                 foreach (var t in targets)
                 {
@@ -247,7 +248,10 @@ namespace SpacePie
                 if (dn != null && current != null && current.IsUnder(dn)) target = dn.Parent;
             }
 
-            long before = roots.Where(r => r.Node != null).Sum(r => r.Node.Size);
+            // Overlapping roots (a folder also scanned on its own) hold the same items: each is counted once.
+            Func<long> scannedSize = () => roots.Where(r => r.Node != null && r.ReadOnly).Sum(r => r.Node.Size) +
+                OutermostTrees(roots.Where(r => r.Node != null && !r.ReadOnly).Select(r => r.Node).ToList()).Sum(d => d.Size);
+            long before = scannedSize();
             var job = new DeleteJob();
             await RunDelete(job, targets, recycle, null);
 
@@ -257,13 +261,14 @@ namespace SpacePie
             ViewsChanged();
             UpdateDriveLabel();
             if (lastView != null && lastView.Visible) lastView.Focus();
-            long freed = before - roots.Where(r => r.Node != null).Sum(r => r.Node.Size);
+            long freed = before - scannedSize();
             string skipped = job.Skipped > 0 ? string.Format(", {0:N0} in use were skipped", job.Skipped) : "";
             string stopped = job.Stop ? " Stopped: the rest was not touched." : "";
+            string emptied = recycle && job.BinBytesFreed > 0 ? string.Format(" Emptied the Recycle Bin: {0} freed.", Fmt.Size(job.BinBytesFreed)) : "";
             statusLabel.Text = (recycle
                 ? string.Format("Moved {0:N0} item{1} ({2}) to the Recycle Bin{3}{4}.", job.Recycled, job.Recycled == 1 ? "" : "s", Fmt.Size(freed), skipped,
-                    job.Errors.Count > 0 ? string.Format(", {0:N0} could not be moved", job.Errors.Count) : "")
-                : string.Format("Freed {0}. {1:N0} files deleted{2}{3}.", Fmt.Size(Math.Max(0, freed)), job.FilesDeleted, skipped,
+                    job.Errors.Count > 0 ? string.Format(", {0:N0} could not be moved", job.Errors.Count) : "") + emptied
+                : string.Format("Freed {0}. {1:N0} files deleted{2}{3}.", Fmt.Size(Math.Max(0, freed) + job.BinBytesFreed), job.FilesDeleted, skipped,
                     job.Errors.Count > 0 ? string.Format(", {0:N0} items could not be deleted", job.Errors.Count) : "")) + stopped;
 
             if (job.Errors.Count > 0 && SelfTestDir == null) ShowDeleteErrors(job.Errors, recycle ? "moved to the Recycle Bin" : "deleted");
@@ -509,6 +514,20 @@ namespace SpacePie
             return null;
         }
 
+        /// <summary>The scanned folder at exactly path in every root holding it (roots can overlap).</summary>
+        List<DirNode> FindScannedAll(string path)
+        {
+            var list = new List<DirNode>();
+            if (string.IsNullOrEmpty(path)) return list;
+            foreach (var r in roots)
+            {
+                if (r.Node == null || r.ReadOnly || !IsWithin(path, r.Node.FullPath.TrimEnd('\\'))) continue;
+                var n = FindByPath(r.Node, path);
+                if (n != null && SamePath(n.FullPath, path)) list.Add(n);
+            }
+            return list;
+        }
+
         /// <summary>Brings the scanned trees up to date after a deletion: removes what is gone, rescans folders that remain.</summary>
         async Task ApplyDeleted(List<DeleteTarget> targets)
         {
@@ -517,18 +536,22 @@ namespace SpacePie
                 if (t.RecycleBin) continue;
                 if (!t.IsDir)
                 {
-                    var d = t.File != null && IsAttached(t.File.Dir) ? t.File.Dir : FindScanned(Native.ParentDir(t.Path), true);
-                    if (d != null && !Native.Exists(t.Path)) d.RemoveFileRec(Native.FileName(t.Path));
+                    var dirs = FindScannedAll(Native.ParentDir(t.Path));
+                    if (t.File != null && IsAttached(t.File.Dir) && !dirs.Contains(t.File.Dir)) dirs.Add(t.File.Dir);
+                    if (!Native.Exists(t.Path)) foreach (var d in dirs) d.RemoveFileRec(Native.FileName(t.Path));
                     continue;
                 }
-                var dn = t.Dir != null && IsAttached(t.Dir) ? t.Dir : FindScanned(t.Path, true);
-                if (dn == null) continue;
-                if (!Native.Exists(t.Path)) { if (dn.Parent != null) RemoveNode(dn); continue; }
+                var nodes = FindScannedAll(t.Path);
+                if (t.Dir != null && IsAttached(t.Dir) && !nodes.Contains(t.Dir)) nodes.Add(t.Dir);
+                if (!Native.Exists(t.Path)) { foreach (var dn in nodes) if (dn.Parent != null) RemoveNode(dn); continue; }
                 string p = t.Path;
-                DirNode fresh = null;
-                var s = new Scanner();
-                await RunThread(() => fresh = s.Run(p));
-                if (IsAttached(dn)) ReplaceNode(dn, fresh);
+                foreach (var dn in nodes)
+                {
+                    DirNode fresh = null;
+                    var s = new Scanner { KeepExtra = Scanner.ExtraLinks(dn, true) };   // extra hard links stay uncounted
+                    await RunThread(() => fresh = s.Run(p));
+                    if (IsAttached(dn)) ReplaceNode(dn, fresh);
+                }
             }
         }
     }

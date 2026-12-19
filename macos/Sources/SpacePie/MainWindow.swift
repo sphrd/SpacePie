@@ -12,6 +12,7 @@ final class ScanRoot {
     var previous: PrevNode?            // the scan before this one (folder sizes only), for the Changes view
     var previousTime = Date.distantPast
     var replay: Replay?                // shown from its snapshot while FSEvents replays the changes since
+    var links = LinkTable()            // which path counts each hard-linked file (kept from the scan for live updates)
     /// A scan opened from a file (Open scan): browsed only; nothing is rescanned, watched or deleted.
     var readOnly = false
     var sourceFile = ""
@@ -71,7 +72,11 @@ final class MainWindowController: NSWindowController, NSMenuDelegate,
     static let thisPcName = "This Mac"
 
     // Model
-    var roots: [ScanRoot] = []
+    var roots: [ScanRoot] = [] { didSet { rootsLock.lock(); rootsCopy = roots; rootsLock.unlock() } }
+    // Background readers (suggestions, apps) look scanned folders up while drives come and go on the main thread.
+    private let rootsLock = NSLock()
+    private var rootsCopy: [ScanRoot] = []
+    var rootsForReaders: [ScanRoot] { rootsLock.lock(); defer { rootsLock.unlock() }; return rootsCopy }
     var active: ScanRoot?
     var current: DirNode?
     var rowSlice: [Int: Int] = [:]
@@ -740,6 +745,17 @@ final class MainWindowController: NSWindowController, NSMenuDelegate,
 
     static func same(_ a: String, _ b: String) -> Bool { PathUtil.same(a, b) }
 
+    /// The link table of the scanned drive or folder holding path (the innermost one).
+    func linkTable(for path: String) -> LinkTable? {
+        roots.filter { !$0.readOnly && $0.node != nil && PathUtil.isWithin(path, $0.path) }.max { $0.path.count < $1.path.count }?.links
+    }
+
+    /// Folders holding another link of a file whose counted link went away: read again by the live updates, so the
+    /// file's size moves to one of them.
+    func queueLinkFolders(_ dirs: [String]) {
+        for d in dirs where !fsPending.contains(d) { fsPending.append(d) }
+    }
+
     func findRoot(_ path: String) -> ScanRoot? { roots.first { !$0.readOnly && PathUtil.same($0.path, path) } }
     func rootOf(_ top: DirNode?) -> ScanRoot? { guard let t = top else { return nil }; return roots.first { $0.node === t } }
     func isAttached(_ d: DirNode?) -> Bool { guard let d = d else { return false }; return rootOf(d.top) != nil }
@@ -888,6 +904,7 @@ final class MainWindowController: NSWindowController, NSMenuDelegate,
                     self.scanner = nil; self.scanRoot = nil
                     self.setScanning(false, nil)
                     target.node = result
+                    target.links = s.links
                     target.scanned = Date()
                     self.refreshCapacity(target)
                     self.rememberScan(target, result, complete: !s.cancelled)
@@ -895,7 +912,8 @@ final class MainWindowController: NSWindowController, NSMenuDelegate,
                         snapInfo.scanSeconds = Date().timeIntervalSince(started)
                         self.saveSnapshot(target, result, snapInfo)
                     }
-                    self.startWatching(target)
+                    // From when the scan started: what changed in folders it had already read is applied too.
+                    self.startWatching(target, since: snapInfo.eventId > 0 ? snapInfo.eventId : nil)
                     if self.thisPc {
                         self.showThisPc()
                     } else {
@@ -984,7 +1002,7 @@ final class MainWindowController: NSWindowController, NSMenuDelegate,
     /// The deepest scanned folder holding path; with exact, only a folder whose path is exactly path. A folder another
     /// scan did enter is preferred to one that was skipped (e.g. Desktop scanned on its own, skipped in the disk's scan).
     func findScanned(_ path: String, exact: Bool) -> DirNode? {
-        MainWindowController.findScanned(in: roots.filter { !$0.readOnly }.compactMap { $0.node }, path, exact: exact)
+        MainWindowController.findScanned(in: rootsForReaders.filter { !$0.readOnly }.compactMap { $0.node }, path, exact: exact)
     }
 
     /// findScanned over given trees (a background task takes them on the main thread first).
@@ -1613,13 +1631,16 @@ final class MainWindowController: NSWindowController, NSMenuDelegate,
         }
         if dir.parent == nil { scanPath(rootOf(dir)?.path ?? dir.fullPath); return }
         let path = dir.fullPath
-        let s = Scanner()
+        let links = rootOf(dir.top)?.links ?? LinkTable()
+        let s = Scanner(links: links)
         scanner = s; scanRoot = rootOf(dir.top)
         setScanning(true, "Rescanning " + Fmt.shorten(path, 80) + "...")
         let started = Date()
         DispatchQueue.global(qos: .userInitiated).async {
             let fresh = s.run(path)
+            let relink = links.releaseMissing(dirs: [], trees: [path])
             DispatchQueue.main.async {
+                self.queueLinkFolders(relink)
                 self.whenNoReaders {
                     self.scanner = nil; self.scanRoot = nil
                     self.setScanning(false, nil)

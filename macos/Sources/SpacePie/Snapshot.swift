@@ -315,6 +315,7 @@ final class Replay {
     let loadSeconds: Double
     var historyDone = false
     var events = 0
+    var left = 0               // paths queued up to the end of the history and not applied yet
     var timer: Timer?
     init(_ info: SnapshotInfo, _ loadSeconds: Double) { self.info = info; self.loadSeconds = loadSeconds }
 }
@@ -334,7 +335,15 @@ extension MainWindowController {
             return path
         }
         let exact = clean(p0)
-        if PathUtil.exists(exact) { return exact }
+        if PathUtil.exists(exact) {
+            // Typed in another case (/users/me): the disk's own spelling, so skip lists and lookups match. Links stay as typed.
+            var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+            if realpath(exact, &buf) != nil {
+                let real = String(cString: buf)
+                if real != exact && real.lowercased() == exact.lowercased() { return real }
+            }
+            return exact
+        }
         return clean(p0.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
@@ -439,8 +448,11 @@ extension MainWindowController {
     /// Called when no live changes are waiting: a replay whose history has ended is complete. The tree is up to date, so
     /// it is saved again (with the last event id seen) and the status says how long it took.
     func finishReplays() {
+        // Done when what was queued up to the end of the history is applied; newer changes are ordinary live updates
+        // (on a busy disk the queue is never empty for long).
+        guard !liveWorking, fsDeep.isEmpty else { return }
         for r in roots {
-            guard let rep = r.replay, rep.historyDone, let node = r.node else { continue }
+            guard let rep = r.replay, rep.historyDone, min(rep.left, fsPending.count) == 0, let node = r.node else { continue }
             rep.timer?.invalidate()
             if livePending { refreshAfterLive() }
             r.replay = nil

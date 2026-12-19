@@ -189,6 +189,17 @@ final class InstalledApp {
         }
         func isB(_ x: String) -> Bool { useB && x == b }
         func isN(_ x: String) -> Bool { useN && x == n }
+        // Installed apps whose bundle id extends this one ("com.google.chrome.canary" for "com.google.chrome"): their
+        // items match this app's name too, and must never be taken with it.
+        let longer = otherBundleIds.map { $0.lowercased() }.filter { $0.hasPrefix(b + ".") }
+        /// x is the bundle id or starts with it and a dot (ext, e.g. ".plist", taken off first), and is not another
+        /// installed app's.
+        func owned(_ x: String, _ ext: String = "") -> Bool {
+            guard useB, ext.isEmpty || x.hasSuffix(ext) else { return false }
+            let s = ext.isEmpty ? x : String(x.dropLast(ext.count))
+            guard s == b || s.hasPrefix(b + ".") else { return false }
+            return !longer.contains { s == $0 || s.hasPrefix($0 + ".") }
+        }
         /// tok as a whole dot-separated part of a name: "TEAMID.com.foo.app" or "com.foo.app".
         func hasToken(_ x: String, _ tok: String) -> Bool {
             if tok.isEmpty { return false }
@@ -206,20 +217,20 @@ final class InstalledApp {
             scan(lib + "/Caches", "Cache") { isB($0) || isN($0) }
             scan(lib + "/Logs", "Logs") { isN($0) || isB($0) }
             if !useB { continue }
-            scan(lib + "/Preferences", "Settings") { $0 == b + ".plist" || ($0.hasPrefix(b + ".") && $0.hasSuffix(".plist")) }
-            scan(lib + "/Preferences/ByHost", "Settings") { $0.hasPrefix(b + ".") && $0.hasSuffix(".plist") }
+            scan(lib + "/Preferences", "Settings") { owned($0, ".plist") }
+            scan(lib + "/Preferences/ByHost", "Settings") { owned($0, ".plist") && $0 != b + ".plist" }
             scan(lib + "/Containers", "Container", measure: fullDiskAccess) { $0 == b }
-            scan(lib + "/Group Containers", "Container", measure: fullDiskAccess) { hasToken($0, b) }
+            scan(lib + "/Group Containers", "Container", measure: fullDiskAccess) { x in hasToken(x, b) && !longer.contains { hasToken(x, $0) } }
             scan(lib + "/Saved Application State", "Saved state") { $0 == b + ".savedstate" }
             scan(lib + "/HTTPStorages", "Web data") { $0 == b || $0 == b + ".binarycookies" }
             scan(lib + "/WebKit", "Web data") { $0 == b }
             scan(lib + "/Cookies", "Cookies") { $0 == b + ".binarycookies" }
-            scan(lib + "/LaunchAgents", "Launch agent") { $0.hasPrefix(b) && $0.hasSuffix(".plist") }
+            scan(lib + "/LaunchAgents", "Launch agent") { owned($0, ".plist") }
             scan(lib + "/Application Scripts", "Scripts") { $0 == b }
         }
         if useB {
-            scan("/Library/LaunchDaemons", "Launch daemon", admin: true) { $0.hasPrefix(b) && $0.hasSuffix(".plist") }
-            scan("/Library/PrivilegedHelperTools", "Helper tool", admin: true) { $0.hasPrefix(b) }
+            scan("/Library/LaunchDaemons", "Launch daemon", admin: true) { owned($0, ".plist") }
+            scan("/Library/PrivilegedHelperTools", "Helper tool", admin: true) { owned($0) }
         }
         // Same developer: the developer part of the bundle id ("com.foo" of "com.foo.app"), when no other installed app has
         // it: group containers shared under it, and the app's folder inside a developer folder (Application Support/Foo/App;

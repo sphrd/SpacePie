@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 
 /// Folder sizes of an earlier scan (folders only, no file names), kept to show what changed since.
 final class PrevNode {
@@ -96,11 +97,20 @@ enum History {
     /// Archived scans keep only folders of at least this size (smaller ones never make the Changes list anyway).
     static let archiveMinFolder: Int64 = 4 << 20
 
-    /// The file name part for a drive or folder (the same as its last-scan file).
+    /// The file name part for a drive or folder: readable, plus a short hash of the path, so drives whose names differ
+    /// only in punctuation ("Data 1", "Data-1") never share history. History saved under the older name (readable part
+    /// only) is moved to the new one the first time it is used.
     static func key(_ rootPath: String) -> String {
         var s = ""
         for ch in PathUtil.trim(rootPath).lowercased() { s.append(ch.isLetter || ch.isNumber ? ch : "_") }
-        return s
+        let digest = SHA256.hash(data: Data(PathUtil.trim(rootPath).lowercased().utf8))
+        let key = s + "_" + digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        let fm = FileManager.default
+        for (old, new) in [(folder + "/" + s + ".timeline", folder + "/" + key + ".timeline"), (folder + "/" + s, folder + "/" + key)]
+            where fm.fileExists(atPath: old) && !fm.fileExists(atPath: new) {
+            try? fm.moveItem(atPath: old, toPath: new)
+        }
+        return key
     }
 
     static func timelineFile(_ rootPath: String) -> String { folder + "/" + key(rootPath) + ".timeline" }

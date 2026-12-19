@@ -132,7 +132,8 @@ extension MainWindowController {
             !$0.readOnly && MainWindowController.suggestionDisk(for: $0.path, volumes: volumes) == disk
         }.compactMap { $0.node }
         let installed = (apps ?? []).filter { !$0.uninstalled }
-        readInBackground({ [unowned self] in self.findSuggestions(scanned, volumes: volumes, disk: disk, installed: installed) }, { [weak self] found in
+        let loaded = apps
+        readInBackground({ [unowned self] in self.findSuggestions(scanned, volumes: volumes, disk: disk, installed: installed, loadedApps: loaded) }, { [weak self] found in
             guard let self = self else { return }
             self.suggestFinding = false
             guard gen == self.suggestGen, disk == self.suggestDisk else {
@@ -457,13 +458,29 @@ extension MainWindowController {
         confirmAndDelete(targets, trash: trash) { [weak self] job in
             guard let self = self, job != nil else { done?(job); return }
             self.basketChanged()
+            self.lookAgainAfterDelete()
             done?(job)
+        }
+    }
+
+    /// After a delete from this view: look again now, and once more a few seconds later for what changes right after
+    /// (APFS, Finder and iCloud update the Trash and caches a moment later). Not held back by the pointer being over the
+    /// list, as the live refresh is: the user just asked for these rows to go.
+    func lookAgainAfterDelete() {
+        if selfTestDir != nil { return }
+        suggestDirty = true
+        fillSuggestions(quiet: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self = self, !self.busy, !self.scanning else { return }
+            self.suggestDirty = true
+            self.fillSuggestions(quiet: true)
         }
     }
 
     // MARK: catalogue (runs on a background thread while the trees are held still)
 
-    func findSuggestions(_ scanned: [DirNode], volumes: [String] = [], disk: String? = nil, installed: [InstalledApp] = []) -> [Suggestion] {
+    func findSuggestions(_ scanned: [DirNode], volumes: [String] = [], disk: String? = nil, installed: [InstalledApp] = [],
+                         loadedApps: [InstalledApp]? = nil) -> [Suggestion] {
         if Demo.on { return Demo.suggestions() }   // pictures: never this Mac's caches
         let home = PathUtil.home
         let lib = home + "/Library"
@@ -471,8 +488,16 @@ extension MainWindowController {
         var list: [Suggestion] = []
 
         let includeHome = disk == nil || MainWindowController.suggestionDisk(for: home, volumes: volumes) == disk
-        list.append(MainWindowController.trashSuggestion(home: home, volumes: disk.map { [$0] } ?? volumes,
-                                                        includeHome: includeHome, inspect: { self.inspectTrash($0) }))
+        let trash = MainWindowController.trashSuggestion(home: home, volumes: disk.map { [$0] } ?? volumes,
+                                                         includeHome: includeHome, inspect: { self.inspectTrash($0) })
+        if let disk = disk {
+            // Finder's Trash shows every drive's Trash together; what is on the other drives is named, not emptied here.
+            let others = volumes.filter { !PathUtil.same($0, disk) }
+            let elsewhere = MainWindowController.trashSuggestion(home: home, volumes: others, includeHome: !includeHome,
+                                                                 inspect: { self.inspectTrash($0) })
+            MainWindowController.noteTrashElsewhere(trash, elsewhere.targets, volumes: volumes)
+        }
+        list.append(trash)
 
         if includeHome {
             // Caches that get their own row are not counted again in "User caches".
@@ -507,7 +532,8 @@ extension MainWindowController {
             cacheRow(&list, "pip cache", caches + "/pip", true, devNote)
             cacheRow(&list, "Homebrew cache", caches + "/Homebrew", true, "Downloaded Homebrew bottles and sources. Downloaded again when needed.")
             cacheRow(&list, "Gradle caches", home + "/.gradle/caches", true, devNote)
-            cacheRow(&list, "Maven repository", home + "/.m2/repository", true, devNote)
+            cacheRow(&list, "Maven repository", home + "/.m2/repository", false,
+                     "Downloaded Maven dependencies, downloaded again when needed - but also jars installed with mvn install, which may not be downloadable. Review first.")
             cacheRow(&list, "Cargo registry cache", home + "/.cargo/registry/cache", true, devNote)
             cacheRow(&list, "Go build cache", caches + "/go-build", true, "Go's compiled packages. Rebuilt on the next build.")
             cacheRow(&list, "CocoaPods cache", caches + "/CocoaPods", true, devNote)
@@ -547,7 +573,7 @@ extension MainWindowController {
         }
         // What other cleaners look for too (system caches and logs, removed apps' leftovers, disk images, broken downloads,
         // old updates, more Xcode data, deleted users, broken background items, Mail attachments, Mail trash).
-        findMoreSuggestions(scanned, includeMacLocations: disk == nil || disk == "/" || includeHome, into: &list)
+        findMoreSuggestions(scanned, includeMacLocations: disk == nil || disk == "/" || includeHome, loadedApps: loadedApps, into: &list)
         // Caches inside installed apps' own data folders, one location per app and folder.
         if includeHome { MainWindowController.appCaches(scanned, installed, &list) }
         if let disk = disk { MainWindowController.filterSuggestions(&list, disk: disk, volumes: volumes) }
@@ -568,21 +594,36 @@ extension MainWindowController {
     enum TrashContents {
         case empty
         case missing
-        case contents(size: Int64, incomplete: Bool)
+        case contents(size: Int64, incomplete: Bool, items: Int = 1, cloudOnly: Int64 = 0, listed: Int64 = 0)
         case unreadable(String)
     }
 
-    /// A Trash folder: from the scanned tree when a scan read it, otherwise read now.
-    func inspectTrash(_ path: String) -> TrashContents {
-        if let n = findScanned(path, exact: true), PathUtil.same(n.fullPath, path), !n.insideSkipped, n.fileList != nil {
-            if n.children.isEmpty && n.files == 0 { return .empty }
-            return .contents(size: n.size, incomplete: n.descendants().contains { $0.denied || $0.skipped != .no })
+    /// What a Trash folder holds: size is what emptying it frees on this drive (the app's size, like every other number
+    /// in it); listed is the files' full sizes as Finder lists them; cloudOnly the part kept only in iCloud. Files only
+    /// in iCloud, copies sharing their data (clones, hard links), compressed and sparse files make listed larger.
+    static func trashContents(_ n: DirNode, items: Int) -> TrashContents {
+        var cloud: Int64 = 0
+        var incomplete = false
+        for d in n.descendants() {
+            if d.denied || d.skipped != .no { incomplete = true }
+            for f in d.fileList ?? [] where f.dataless { cloud += f.bytes }
         }
+        return .contents(size: n.size, incomplete: incomplete, items: items, cloudOnly: cloud, listed: n.bytes)
+    }
+
+    /// A Trash folder as it is on the disk now. The scanned tree's sizes are reused only while it holds exactly what
+    /// the folder holds (Finder, other apps and iCloud change the Trash without the scan always seeing it); otherwise
+    /// the folder is read again. Finder's .DS_Store alone counts as empty.
+    func inspectTrash(_ path: String) -> TrashContents {
         do {
             let names = try FileManager.default.contentsOfDirectory(atPath: path)
-            if names.isEmpty { return .empty }
-            let root = Scanner().run(path)
-            return .contents(size: root.size, incomplete: root.descendants().contains { $0.denied || $0.skipped != .no })
+            let items = names.filter { $0 != ".DS_Store" }.count
+            if items == 0 { return .empty }
+            if let n = findScanned(path, exact: true), PathUtil.same(n.fullPath, path), !n.insideSkipped, let files = n.fileList,
+               Set(n.children.map { $0.name } + files.map { $0.name }) == Set(names) {
+                return MainWindowController.trashContents(n, items: items)
+            }
+            return MainWindowController.trashContents(Scanner().run(path), items: items)
         } catch {
             let e = error as NSError
             if e.domain == NSCocoaErrorDomain && (e.code == NSFileNoSuchFileError || e.code == NSFileReadNoSuchFileError) {
@@ -592,14 +633,13 @@ extension MainWindowController {
         }
     }
 
-    /// The hidden Trash folders a drive itself can hold: macOS (.Trashes), Windows ($RECYCLE.BIN, RECYCLER) and Linux
-    /// (.Trash-<uid>). When .Trashes as a whole can't be read (an HFS drive keeps it closed), this user's folder in it.
+    /// The hidden Trash folders a drive itself can hold: this user's folder in .Trashes (macOS; Finder empties only that,
+    /// never other accounts' folders, even where the drive ignores ownership), $RECYCLE.BIN, RECYCLER (Windows) and
+    /// .Trash-<uid> (Linux).
     static func driveTrashFolders(_ volume: String, rootNames: [String]) -> [(path: String, fallback: String?)] {
-        var names = [".Trashes", "$RECYCLE.BIN", "RECYCLER"]
+        var names = [".Trashes/\(getuid())", "$RECYCLE.BIN", "RECYCLER"]
         names += rootNames.filter { $0.hasPrefix(".Trash-") }.sorted()
-        return names.map { name in
-            (PathUtil.join(volume, name), name == ".Trashes" ? PathUtil.join(volume, ".Trashes/\(getuid())") : nil)
-        }
+        return names.map { (PathUtil.join(volume, $0), nil) }
     }
 
     static func trashSuggestion(home: String, volumes: [String], includeHome: Bool = true,
@@ -617,7 +657,7 @@ extension MainWindowController {
         }
         for v in volumes where !PathUtil.same(v, "/") {
             for f in driveTrashFolders(v, rootNames: rootNames(v)) {
-                locations.append((f.path, f.fallback, "Hidden Trash on \(PathUtil.name(v)) (\(PathUtil.name(f.path)))"))
+                locations.append((f.path, f.fallback, "Hidden Trash on \(PathUtil.name(v)) (\(String(f.path.dropFirst(PathUtil.trim(v).count + 1).split(separator: "/").first ?? ""))))"))
             }
         }
         for loc in locations {
@@ -632,17 +672,41 @@ extension MainWindowController {
                 break
             case .unreadable(let reason):
                 issues.append("\(loc.label) could not be read: \(reason)")
-            case .contents(let size, let incomplete):
+            case .contents(let size, let incomplete, let items, let cloudOnly, let listed):
                 let t = DeleteTarget(path: path, label: loc.label, isDir: true, size: size, note: "empty the Trash")
                 t.contentsOnly = true; t.emptyTrash = true
                 trash.targets.append(t)
                 if incomplete { issues.append("\(loc.label) could not be fully measured") }
+                else if size == 0 && listed == 0 {
+                    issues.append("\(loc.label) holds \(Fmt.count(items)) empty item\(items == 1 ? "" : "s")")
+                }
+                // Finder lists the files' full sizes; say why emptying frees less here (only big differences).
+                if listed - size >= max(50 * 1_048_576, size / 10) {
+                    var why: [String] = []
+                    if cloudOnly > 0 { why.append("\(Fmt.size(cloudOnly)) is kept only in iCloud (emptying frees iCloud storage, not this Mac)") }
+                    if listed - size - cloudOnly >= 50 * 1_048_576 { why.append("the rest shares its data with other files or is compressed") }
+                    issues.append("Finder lists \(Fmt.size(listed)) in \(loc.label); emptying it frees \(Fmt.size(size)) on this drive: " + why.joined(separator: "; "))
+                }
             }
         }
         trash.size = trash.targets.reduce(Int64(0)) { $0 + $1.size }
         trash.location = trash.targets.isEmpty ? (issues.isEmpty ? "Empty" : "Unavailable") : "\(Fmt.count(trash.targets.count)) locations"
         if !issues.isEmpty { trash.note += " " + issues.joined(separator: "; ") + "." }
         return trash
+    }
+
+    /// Adds to the Trash note what Finder's Trash also shows from other drives (the Mac's Trash, other drives' hidden
+    /// Trash folders): its size per drive, and that selecting that drive empties it.
+    static func noteTrashElsewhere(_ trash: Suggestion, _ elsewhere: [DeleteTarget], volumes: [String],
+                                   name: (String) -> String = { FileManager.default.displayName(atPath: $0) }) {
+        var perDrive: [(String, Int64)] = []
+        for t in elsewhere {
+            let drive = suggestionDisk(for: t.path, volumes: volumes) ?? "/"
+            if let i = perDrive.firstIndex(where: { $0.0 == drive }) { perDrive[i].1 += t.size } else { perDrive.append((drive, t.size)) }
+        }
+        if perDrive.isEmpty { return }
+        let parts = perDrive.map { ($0.1 > 0 ? Fmt.size($0.1) : "items") + " on " + name($0.0) }
+        trash.note += " Finder's Trash also shows \(parts.joined(separator: ", ")); select \(perDrive.count == 1 ? "that drive" : "those drives") to empty \(perDrive.count == 1 ? "it" : "them")."
     }
 
     func cacheRow(_ list: inout [Suggestion], _ name: String, _ dir: String, _ safe: Bool, _ note: String) {

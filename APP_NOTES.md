@@ -544,6 +544,23 @@ patterns (Part 3) are applied through the WinForms mapping below.
   - "System / not readable" after emptying the Trash = Time Machine local snapshots holding the deleted data (checked with
     `tmutil listlocalsnapshots /`). Purgeable space: no supported API purges it all (tools that do fill the disk until
     macOS purges, or thin snapshots); the System view explains it frees itself and that deleting snapshots frees most now.
+  - After a permanent delete (macOS) free space and the chart are read again 3 s later (APFS frees blocks lazily). If less
+    than half of what was deleted (>= 50 MB) came free and `tmutil listlocalsnapshots <mount>` lists snapshots, a prompt
+    explains the snapshots hold the files and offers to delete them (tmutil, then one admin prompt for what is left).
+  - Deleting every snapshot of a drive runs `tmutil thinlocalsnapshots <mount> 999999999999 4` first (macOS removes them
+    itself, the way it does when it needs space), then `deletelocalsnapshots` for what is still listed. Reason: after a
+    plain deletelocalsnapshots on a nearly full disk, Finder showed 84 GB free but apps still reported ~3 GB and refused
+    to open, even after reopening them; only a restart fixed it (macOS kept its old figure of available space).
+  - Trash showed 0 B while Finder's Trash was not empty: the size came from the scanned tree, which can be out of date
+    (Finder/iCloud change the Trash). `inspectTrash` now lists the folder and reuses the tree only when it holds exactly
+    the same names (.DS_Store alone = empty). The note names Finder's Trash items on other drives (per-drive scope) and
+    items that take 0 B here (iCloud only). After a delete from Suggestions it looks again at once and 4 s later.
+  - Then, with Full Disk Access granted and only the Mac's Trash in use, it still said 0 B right after a scan. Sizing the
+    Trash by the files' full sizes (like Finder lists them) was wrong: it showed 16 GB, far more than emptying freed
+    (iCloud-only files, clones/hard links, compressed and sparse files free less or nothing). The Trash is sized by the
+    space emptying it frees (`n.size`, like the rest of the app); when Finder's figure is much larger the note gives both
+    and why (`trashContents`: size, listed, cloudOnly). The snapshot check after a delete finds the drive by path prefix
+    (the home folder is mounted at /System/Volumes/Data, not /).
   - Screenshots retaken with the demo volume (2560x1389, full Retina, not scaled); the demo-shots run selects Macintosh HD
     for the Suggestions picture (its made-up items are the Mac's). Rerun `make_demo_mac.py` before each run, because the
     "deleting" picture really deletes the demo `node_modules`. Website: one block per view with its full-width picture and
@@ -918,6 +935,35 @@ patterns (Part 3) are applied through the WinForms mapping below.
 - **Checks:** `--cli selftest <scratch>` (14 checks incl. live updates, Recycle Bin on CI, contents-only delete,
   duplicates, export, history) and `--cli screenshot <out> <folder>` (every view) run the real window; CI runs the
   self-test and the master file table check on the elevated Windows runner.
+- **Audit (v2.6.1), rules that keep these bugs out:**
+  - A refilled list keeps its selection by item (identity or path), never by row number (`Page.setRows`): a delete
+    shortcut must never act on another file.
+  - Uninstall matches a bundle id only as itself or followed by a dot, never a longer installed id's items
+    (com.google.chrome vs .canary); folders another app's name matches too, or outside Library/temp, are never sure.
+  - Deleting never enters another volume mounted inside a folder (st_dev check); live updates never add a mount point
+    (e.g. /Volumes/USB) to the tree it appears in.
+  - A drive's hidden Trash is only `.Trashes/<uid>` (never other users'); targets another target covers are dropped
+    before a delete (`withoutCovered`, respects excluded folders); the index skips Trash folders and Deleted Users.
+  - Background searches read `rootsForReaders` (lock-protected copy) and get the apps list passed in (nil = not loaded).
+  - Live updates start from the scan's first event id; a lost subfolder is rescanned, only a lost root asks for a rescan.
+  - A scan root may be a link (/tmp); a path typed in another case takes the disk's spelling.
+  - Windows: Recycle Bins are emptied before items are moved there; searches run on the thread pool (`Task.Run`);
+    nested scanned roots are counted once; SHQUERYRBINFO is 20 bytes on 32-bit, 24 on 64-bit.
+  - Windows hard links: folders under the Windows folder are read with `GetFileInformationByHandleEx`
+    (FileIdBothDirectoryInfo; FileId at 0x60, FileName at 0x68) and a per-scan set of file ids, so a further link
+    counts no space (Alloc = 0, as the master file table reader); falls back to FindFirstFile when that fails. Live
+    updates and subfolder rescans keep a file's earlier "extra link" state by full path (`Scanner.ExtraLinks`).
+  - Not fixed yet: hard links outside the Windows folder are still counted per link by the folder-by-folder scan
+    (Windows), and links in a newly appearing folder are counted again.
+  - macOS hard links: each ScanRoot keeps a `LinkTable` (file id -> the path that counts it, all paths, per folder) from
+    its scan; live updates, subfolder rescans and deletes use it; when the counted link goes, `releaseMissing` returns
+    the folders of the other links, which are read again so one of them counts the file. A scan loaded from disk has
+    no ids: a file that was an extra link stays one until the table knows it.
+  - Replaying history finishes when the paths queued up to the end of the history are applied (`Replay.left`), not
+    when the queue is empty (on a busy disk it rarely is). History files are named readable part + 4-byte hash of the
+    path ("Data 1" and "Data-1" no longer share); older files are moved to the new name on first use.
+  - A suggestion's own row deletes (or adds to the delete list) its checked locations only; a folder that stays after a
+    delete loses only its lock flags, not hidden or others.
 
 ## Releases
 
@@ -1003,6 +1049,14 @@ patterns (Part 3) are applied through the WinForms mapping below.
   deselects, selected rows always drawn in full; a drive's free space large in the chart centre; the Suggestions chart
   shows at once while they are looked for again; the window stays on the screen when zooming raises its minimum width.
   update window centred on the app; no dark corners on the scan bar's Cancel.
+- v2.6.1 (2026-12-19): Trash sized by the space emptying it frees (re-read when the scan is out of date; Finder's larger
+  figure explained, iCloud-only part named); Suggestions refresh right after a delete; after a permanent delete free
+  space is read again and Time Machine local snapshots still holding the files are offered for deletion (thinned by
+  macOS first). Audit fixes: a refilled list keeps its selection by item; uninstall no longer takes another app's items
+  (com.x.app vs com.x.app.beta) or shared folders; deletes and admin deletes never enter a drive mounted inside a
+  folder; only this user's .Trashes; overlapping targets counted and deleted once; hard links counted once after live
+  updates, rescans and deletes (macOS) and under C:\Windows without admin rights (Windows); Recycle Bin emptied before
+  items are moved to it; suggestion search off the UI thread (Windows); crash fixes, CSV formula escaping.
 - v2.6.0 (2026-11-24): Apps: an app's size includes the folders it made anywhere on the scanned drives (Windows: AppData,
   ProgramData, Common Files, Temp; macOS: ~/Library, /Library, temporary files, hidden folders), found in the scan index;
   inside a developer's folder the app's name without the developer's matches too (`Common Files\Adobe\Acrobat`,

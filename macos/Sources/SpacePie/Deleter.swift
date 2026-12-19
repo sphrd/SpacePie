@@ -16,6 +16,8 @@ final class DeleteTarget {
     }
 
     static func from(_ it: ItemInfo) -> [DeleteTarget] {
+        // A suggestion's own row stands for its checked locations only: unchecked ones (often "review first") never go.
+        if let s = it.suggestion, it.groupOf == nil, let t = it.targets { return t.filter { x in s.index(of: x).map { s.isChecked($0) } ?? false } }
         if let t = it.targets { return t }
         if it.isDir, let d = it.dir {
             let t = DeleteTarget(path: d.fullPath, label: d.name, isDir: true, size: d.size)
@@ -122,7 +124,15 @@ final class DeleteJob {
     func delete(_ path: String) {
         var st = stat()
         if lstat(path, &st) != 0 { error(path, errno); return }
-        if (st.st_mode & S_IFMT) == S_IFDIR { deleteTree(path) } else { deleteFile(path, st) }
+        if (st.st_mode & S_IFMT) == S_IFDIR { deleteTree(path, st.st_dev) } else { deleteFile(path, st) }
+    }
+
+    /// A folder on another device than the folder holding it: a drive or disk image mounted there. Never entered: its
+    /// files are not part of what was chosen (the scan does not count them either).
+    private func otherVolume(_ p: String, _ st: stat, _ dev: dev_t) -> Bool {
+        if dev == 0 || st.st_dev == dev { return false }
+        lock.lock(); _failed.append(p); _errors.append(p + "  -  another drive is mounted here; it was left alone"); lock.unlock()
+        return true
     }
 
     /// Deletes everything inside a folder and keeps the folder.
@@ -139,12 +149,14 @@ final class DeleteJob {
         }
         contentsRoot = PathUtil.trim(dir)
         defer { contentsRoot = "" }
+        var top = stat()
+        let dev = stat(dir, &top) == 0 ? top.st_dev : 0
         for name in names where !exclude.contains(name) {
             if stopped { return }
             let p = PathUtil.join(dir, name)
             var st = stat()
             if lstat(p, &st) != 0 { error(p, errno); continue }
-            if (st.st_mode & S_IFMT) == S_IFDIR { deleteTree(p) } else { deleteFile(p, st) }
+            if (st.st_mode & S_IFMT) == S_IFDIR { if !otherVolume(p, st, dev) { deleteTree(p, dev) } } else { deleteFile(p, st) }
         }
     }
 
@@ -168,7 +180,7 @@ final class DeleteJob {
         if (st.st_mode & S_IFMT) == S_IFDIR { chmod(path, (st.st_mode & 0o7777) | S_IRWXU) }
     }
 
-    private func deleteTree(_ dir: String) {
+    private func deleteTree(_ dir: String, _ dev: dev_t) {
         current = dir
         unlockForDelete(dir)
         // A folder not downloaded from iCloud cannot be listed while downloads are off; allow fetching its names here
@@ -180,13 +192,16 @@ final class DeleteJob {
                 let p = PathUtil.join(dir, n)
                 var st = stat()
                 if lstat(p, &st) != 0 { error(p, errno); continue }
-                if (st.st_mode & S_IFMT) == S_IFDIR { deleteTree(p) } else { deleteFile(p, st) }
+                if (st.st_mode & S_IFMT) == S_IFDIR { if !otherVolume(p, st, dev) { deleteTree(p, dev) } } else { deleteFile(p, st) }
             }
         }
         if stopped { return }
         if rmdir(dir) == 0 { gone(dir); return }
         let e = errno
-        if chflags(dir, 0) == 0 && rmdir(dir) == 0 { gone(dir); return }
+        // Only a lock stops rmdir: clear just that (a folder that stays keeps its other flags, e.g. hidden).
+        var fst = stat()
+        if lstat(dir, &fst) == 0, fst.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0,
+           chflags(dir, fst.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)) == 0 && rmdir(dir) == 0 { gone(dir); return }
         if e == EACCES || e == EPERM {
             unlockForDelete(PathUtil.parent(dir))
             if rmdir(dir) == 0 { gone(dir); return }

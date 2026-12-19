@@ -69,7 +69,7 @@ extension MainWindowController {
     /// More places other Mac cleaners look (CleanMyMac's System Junk, Trash Bins, Mail Attachments and Uninstaller
     /// leftovers), with the same rules as the rest: one line on what deleting means, items to review start unchecked,
     /// never anything inside an app. Runs on a background thread while the trees are held still.
-    func findMoreSuggestions(_ scanned: [DirNode], includeMacLocations: Bool = true, into list: inout [Suggestion]) {
+    func findMoreSuggestions(_ scanned: [DirNode], includeMacLocations: Bool = true, loadedApps: [InstalledApp]? = nil, into list: inout [Suggestion]) {
         let home = PathUtil.home, lib = home + "/Library"
         let admin = "macOS asks for your administrator password."
 
@@ -123,7 +123,7 @@ extension MainWindowController {
 
             // Leftovers of apps that are no longer installed (named after their bundle id; review first).
             let orphans = Suggestion("Leftovers of removed apps", safe: false, note: "Settings, caches and data of apps that are no longer on this Mac (matched by their app id). Check them before deleting.")
-            for t in orphanLeftovers() { orphans.targets.append(t); orphans.size += t.size }
+            for t in orphanLeftovers(apps: loadedApps) { orphans.targets.append(t); orphans.size += t.size }
             orphans.location = "\(Fmt.count(orphans.targets.count)) items"
             if !orphans.targets.isEmpty { list.append(orphans) }
 
@@ -285,7 +285,8 @@ extension MainWindowController {
 
     /// Items in ~/Library named after an app id whose app is no longer installed, nor any other app of the same developer
     /// (an app's id, or its helper's "com.vendor.app.helper"). Never Apple's, never shared group containers.
-    func orphanLeftovers(home: String = PathUtil.home) -> [DeleteTarget] {
+    /// apps: the installed apps as loaded (taken on the main thread); nil when not loaded yet (read from the disk here).
+    func orphanLeftovers(home: String = PathUtil.home, apps: [InstalledApp]?) -> [DeleteTarget] {
         let lib = home + "/Library"
         let installed = (apps?.filter { !$0.uninstalled } ?? InstalledApp.readAll(InstalledApp.defaultRoots)).map { $0.bundleId.lowercased() }
             + MainWindowController.installedComponentIds(home: home)
@@ -353,6 +354,8 @@ extension MainWindowController {
                 let lower = path.lowercased()
                 if lower.contains(".app/") || lower.hasSuffix(".app") || lower.contains(".utm") || lower.contains(".pvm") || lower.contains(".vmwarevm")
                     || lower.contains(".photoslibrary") || lower.contains("/library/caches") { continue }
+                // The Trash and deleted accounts have their own suggestions: never the same file twice.
+                if lower.contains("/.trash") || lower.contains("/deleted users") || lower.contains("/$recycle.bin") { continue }
                 let inLibrary = PathUtil.isWithin(path, home + "/Library") || PathUtil.isWithin(path, "/Library")
                 let inUpdates = inLibrary && path.split(separator: "/").contains { updateDirs.contains($0.lowercased()) }
                 let inDownloads = PathUtil.isWithin(path, home + "/Downloads") || PathUtil.isWithin(path, home + "/Desktop")

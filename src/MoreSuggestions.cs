@@ -135,15 +135,16 @@ namespace SpacePie
             foreach (var r in scanned)
                 foreach (var d in r.Descendants())
                 {
-                    if (d.FileList == null) continue;
+                    var fl = d.FileList;
+                    if (fl == null) continue;
                     string dp = d.FullPath;
                     if (string.Equals(dp.TrimEnd('\\'), downloads, StringComparison.OrdinalIgnoreCase) || IsSystemOrAppPath(dp)) continue;
-                    for (int i = 0; i < d.FileList.Length; i++)
+                    for (int i = 0; i < fl.Length; i++)
                     {
-                        var f = d.FileList[i];
+                        var f = fl[i];
                         string ext = Path.GetExtension(f.Name).ToLowerInvariant();
                         if (ext != ".iso" && ext != ".img") continue;
-                        long size = FileIndex.Measure(ref d.FileList[i]);
+                        long size = FileIndex.Measure(ref fl[i]);
                         if (size < 10L << 20 || f.OnlineOnly || f.LastUse <= 0 || f.LastUse > monthAgo) continue;
                         images.Targets.Add(new DeleteTarget { Path = Native.Join(dp, f.Name), Label = f.Name, Size = size, Note = "disk image" });
                         images.Size += size;

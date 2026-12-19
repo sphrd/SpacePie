@@ -83,8 +83,10 @@ extension MainWindowController {
         })
     }
 
-    static func csv(_ s: String) -> String {
-        s.rangeOfCharacter(from: CharacterSet(charactersIn: ",\";\n\r")) != nil ? "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : s
+    static func csv(_ s0: String) -> String {
+        // A cell starting like a formula (a file named "=HYPERLINK(...)") is kept as text in Excel and Numbers.
+        let s = s0.first.map { "=+-@\t\r".contains($0) } == true && Double(s0) == nil ? "'" + s0 : s0
+        return s.rangeOfCharacter(from: CharacterSet(charactersIn: ",\";\n\r")) != nil ? "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : s
     }
 
     static func listCsv(_ p: Page) -> String {

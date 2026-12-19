@@ -80,6 +80,25 @@ namespace SpacePie
         [DllImport("kernel32.dll", ExactSpelling = true)]
         public static extern bool FindClose(IntPtr handle);
 
+        public const int FileIdBothDirectoryInfo = 10;
+        public const int FileIdBothDirectoryRestartInfo = 11;
+        public const int ErrorNoMoreFiles = 18;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+        public static extern bool GetFileInformationByHandleEx(IntPtr handle, int infoClass, byte* buffer, uint bufferSize);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        public static extern bool CloseHandle(IntPtr handle);
+
+        /// <summary>A folder opened for listing (FILE_LIST_DIRECTORY, shared, backup semantics); InvalidHandle on failure.</summary>
+        public static IntPtr OpenDirectory(string path)
+        {
+            return CreateFileW(LongPath(path), 0x1, 0x7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        }
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
         static extern bool DeleteFileW(string path);
 

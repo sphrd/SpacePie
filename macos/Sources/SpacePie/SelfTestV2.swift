@@ -216,7 +216,7 @@ extension SelfTestRun {
             let trash = MainWindowController.trashSuggestion(home: "/test-home", volumes: ["/", "/Volumes/external", "/Volumes/unreadable"],
                                                              rootNames: { _ in [] }) { path in
                 if path == "/test-home/.Trash" { return .contents(size: 0, incomplete: false) }
-                if path == "/Volumes/external/.Trashes" { return .contents(size: 500, incomplete: true) }
+                if path == "/Volumes/external/.Trashes/\(getuid())" { return .contents(size: 500, incomplete: true) }
                 if path.hasPrefix("/Volumes/external/") { return .missing }
                 if path == "/Volumes/unreadable/.Trashes" || path == "/Volumes/unreadable/.Trashes/\(getuid())" { return .unreadable("access denied") }
                 if path.hasPrefix("/Volumes/unreadable/") { return .missing }
@@ -226,6 +226,22 @@ extension SelfTestRun {
             self.check(trash.alwaysShow && !trash.safe && trash.targets.count == 2 && trash.size == 500
                        && trash.checkState == 0 && trash.note.contains("access denied") && trash.note.contains("not be fully measured"),
                        "trash suggestion: zero-size items remain selectable, incomplete and unreadable locations are reported, unchecked by default")
+            self.check(trash.note.contains("Trash holds 1 empty item"), "trash suggestion: a Trash of empty items says so")
+            let mac = MainWindowController.trashSuggestion(home: "/test-home", volumes: ["/"]) { _ in .empty }
+            let onSSD = DeleteTarget(path: "/Volumes/SSD/.Trashes/501", label: "x", isDir: true, size: 2_000_000)
+            MainWindowController.noteTrashElsewhere(mac, [onSSD], volumes: ["/", "/Volumes/SSD"], name: { PathUtil.name($0) })
+            self.check(mac.targets.isEmpty && mac.note.contains("also shows \(Fmt.size(2_000_000)) on SSD; select that drive"),
+                       "trash suggestion: Finder's Trash items on another drive are named, not emptied here")
+            let tn = DirNode(name: "/test-home/.Trash", parent: nil)
+            tn.fileList = []
+            tn.setFiles([FileRec(name: "cloud.mov", bytes: 3_000_000_000, alloc: 0, modified: 0, flags: FileRec.datalessFlag, accessed: 0),
+                         FileRec(name: "local.zip", bytes: 1_000_000, alloc: 1_048_576, modified: 0, flags: 0, accessed: 0)])
+            let tc = MainWindowController.trashContents(tn, items: 2)
+            let finderSized = MainWindowController.trashSuggestion(home: "/test-home", volumes: []) { $0 == "/test-home/.Trash" ? tc : .empty }
+            self.check(finderSized.size == tn.size && tn.size == (DirNode.onDisk ? 1_048_576 : 3_001_000_000)
+                       && (!DirNode.onDisk || finderSized.note.contains("Finder lists \(Fmt.size(3_001_000_000)) in Trash; emptying it frees \(Fmt.size(1_048_576))")
+                           && finderSized.note.contains("\(Fmt.size(3_000_000_000)) is kept only in iCloud")),
+                       "trash suggestion: sized by the space emptying it frees (iCloud-only files free none), Finder's larger figure explained")
             var homeInspected: [String] = []
             let empty = MainWindowController.trashSuggestion(home: "/test-home", volumes: []) { homeInspected.append($0); return .empty }
             self.check(homeInspected == ["/test-home/.Trash", "/test-home/Library/Mobile Documents/.Trash"],
@@ -235,18 +251,36 @@ extension SelfTestRun {
             let external = MainWindowController.trashSuggestion(home: "/Users/test", volumes: ["/Volumes/USB"], includeHome: false,
                                                                 rootNames: { _ in ["Photos", ".Trash-1000", ".Trashes"] }) { path in
                 inspected.append(path)
-                if path == "/Volumes/USB/.Trashes" { return .unreadable("closed") }
                 return .contents(size: 1, incomplete: false)
             }
-            let wanted = ["/Volumes/USB/.Trashes", "/Volumes/USB/.Trashes/\(getuid())", "/Volumes/USB/$RECYCLE.BIN",
-                          "/Volumes/USB/RECYCLER", "/Volumes/USB/.Trash-1000"]
+            let wanted = ["/Volumes/USB/.Trashes/\(getuid())", "/Volumes/USB/$RECYCLE.BIN", "/Volumes/USB/RECYCLER", "/Volumes/USB/.Trash-1000"]
             self.check(inspected == wanted && external.targets.count == 4 && external.targets[0].path == "/Volumes/USB/.Trashes/\(getuid())",
-                       "trash suggestion: an external drive empties only its own hidden Trash folders (macOS, Windows, Linux), never the Mac's Trash")
+                       "trash suggestion: an external drive empties only its own hidden Trash folders (this user's .Trashes, Windows, Linux), never the Mac's Trash or other users'")
             let target = DeleteTarget(path: self.P("missing-trash"), label: "Trash", isDir: true, size: 0)
             target.emptyTrash = true
             let job = DeleteJob()
             job.run([target], trash: false)
             self.check(!job.errors.isEmpty && job.failedPaths.contains(target.path), "trash: unreadable contents report failure")
+
+            // Hard links: counted once by the scan; when the counted link is deleted, exactly one of the others counts
+            // the file (three links, so two stay linked after the delete).
+            let ld = self.P("links")
+            for d in ["one", "two", "three"] { try? fm.createDirectory(atPath: ld + "/" + d, withIntermediateDirectories: true) }
+            fm.createFile(atPath: ld + "/one/a.bin", contents: Data(count: 100_000))
+            try? fm.linkItem(atPath: ld + "/one/a.bin", toPath: ld + "/two/b.bin")
+            try? fm.linkItem(atPath: ld + "/one/a.bin", toPath: ld + "/three/c.bin")
+            let ls = Scanner()
+            let ltree = ls.run(ld)
+            let names = ["a.bin": "one", "b.bin": "two", "c.bin": "three"]
+            let counted = ltree.descendants().flatMap { $0.fileList ?? [] }.filter { $0.flags & FileRec.hardLinkFlag == 0 }.map { $0.name }
+            let keeperDir = counted.first.flatMap { names[$0] } ?? "one"
+            try? fm.removeItem(atPath: ld + "/" + keeperDir + "/" + (counted.first ?? "a.bin"))
+            let relink = Set(ls.links.releaseMissing(dirs: [ld + "/" + keeperDir]))
+            let others = ["one", "two", "three"].filter { $0 != keeperDir }
+            let reread = others.compactMap { ltree.child($0) }.flatMap { Scanner.readFiles($0, links: ls.links) ?? [] }
+            let nowCounted = reread.filter { $0.alloc > 0 && $0.flags & FileRec.hardLinkFlag == 0 }.count
+            self.check(counted.count == 1 && relink == Set(others.map { ld + "/" + $0 }) && reread.count == 2 && nowCounted == 1,
+                       "hard links: counted once; deleting the counted link moves the size to exactly one other link (counted \(counted), now \(nowCounted))")
 
             let trashDir = self.P("trash-acl")
             try? fm.createDirectory(atPath: trashDir + "/ro/inner", withIntermediateDirectories: true)
@@ -438,7 +472,7 @@ extension SelfTestRun {
             for p in ["Preferences/com.dsaorphanvendor.dsaorphan.plist", "Application Support/com.dsaorphanvendor.dsaorphan", "Application Support/com.apple.dsatest", "Preferences/org.cups.dsatest.plist"] {
                 try? fm.setAttributes([.modificationDate: longAgo], ofItemAtPath: home + "/Library/" + p)
             }
-            let orphans = w.orphanLeftovers(home: home).map { PathUtil.name($0.path) }
+            let orphans = w.orphanLeftovers(home: home, apps: w.apps).map { PathUtil.name($0.path) }
             let orphanOk = orphans.contains("com.dsaorphanvendor.dsaorphan.plist") && orphans.contains("com.dsaorphanvendor.dsaorphan") && !orphans.contains("com.apple.dsatest")
                 && !orphans.contains("com.dsarecentvendor.dsarecent.plist") && !orphans.contains("org.cups.dsatest.plist")
 

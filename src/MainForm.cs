@@ -782,12 +782,19 @@ namespace SpacePie
         /// <summary>A drive scanned in this session is shown from memory (live updates keep it current); Rescan scans it again.</summary>
         void ChooseDrive(string path)
         {
-            if (busy) return;
+            if (busy) { if (active != null) pathBox.Text = active.Path; return; }
             var r = FindRoot(path);
             if (r != null && (r.Node != null || r.Scanning))
             {
                 SelectRoot(r);
                 viewTabs.SelectedIndex = pages.IndexOf(pContents);
+                return;
+            }
+            // One scan at a time: the view still follows to the drive picked, which can be scanned afterwards.
+            if (scanning)
+            {
+                if (r != null) { ShowUnscanned(r); viewTabs.SelectedIndex = pages.IndexOf(pContents); }
+                else if (active != null) pathBox.Text = active.Path;
                 return;
             }
             StartScan();
@@ -1719,7 +1726,7 @@ namespace SpacePie
 
             string path = dir.FullPath;
             var owner = RootOf(dir.Top);
-            var s = new Scanner();
+            var s = new Scanner { KeepExtra = Scanner.ExtraLinks(dir, true) };   // extra hard links stay uncounted
             scanner = s;
             scanRoot = owner;
             SetScanning(true, "Rescanning " + Fmt.Shorten(path, 80) + "...");

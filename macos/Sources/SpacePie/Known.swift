@@ -129,7 +129,7 @@ enum Known {
         P(lib + "/pnpm/store", I("pnpm store", safe, "Shared store of pnpm packages; projects link to it.", "pnpm store prune"))
         P(h + "/.gradle/caches", I("Gradle cache", safe, "Downloaded dependencies and build caches.", "Delete it; Gradle downloads what it needs again."))
         P(h + "/.gradle", I("Gradle data", review, "Gradle's caches, daemons and wrapper downloads.", nil))
-        P(h + "/.m2/repository", I("Maven repository", safe, "Downloaded Maven dependencies.", "Delete it; Maven downloads what it needs again."))
+        P(h + "/.m2/repository", I("Maven repository", review, "Downloaded Maven dependencies, and jars installed with mvn install (those may not be downloadable).", "Delete what Maven can download again; keep your own installed jars."))
         P(h + "/.cargo/registry", I("Cargo registry", safe, "Downloaded Rust crates.", "cargo cache --autoclean (cargo-cache), or delete it."))
         P(h + "/.rustup/toolchains", I("Rust toolchains", review, "Installed Rust compilers.", "rustup toolchain list / uninstall."))
         P(h + "/go/pkg/mod", I("Go module cache", safe, "Downloaded Go modules.", "go clean -modcache"))

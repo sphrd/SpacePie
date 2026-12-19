@@ -125,6 +125,7 @@ extension MainWindowController {
     func syncChartVisibility() {
         let hide = activePage === pContents && thisPc
         if hide && chartPanel.superview != nil {
+            chart.stopWorking()
             split2.removeArrangedSubview(chartPanel)
             chartPanel.removeFromSuperview()
             split2.adjustSubviews()
@@ -156,7 +157,9 @@ extension MainWindowController {
 
     func scope() -> DirNode? {
         if let c = current, isAttached(c) { return c }
-        return active?.node ?? roots.first { $0.node != nil }?.node
+        // The selected drive, even before its scan is done: never another drive's data under its name.
+        if let a = active { return a.node }
+        return roots.first { $0.node != nil }?.node
     }
 
     /// Chart hover for a list row: the slice of a top-level row; for a row inside an expanded folder (Contents), the
